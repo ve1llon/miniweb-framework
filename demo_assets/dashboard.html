@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>miniweb</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; color: #202a32; background: white; font: 16px/1.5 system-ui, sans-serif; }
+main { max-width: 860px; margin: 36px auto; padding: 0 16px; }
+h1 { margin: 0 0 20px; font-size: 30px; }
+h2 { margin: 0; font-size: 19px; }
+form, .actions, .journal-head { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; }
+label { display: grid; gap: 4px; font-size: 14px; }
+.source { flex: 1 1 220px; }
+input, textarea, button { font: inherit; border: 1px solid #aeb8bf; border-radius: 5px; padding: 7px 10px; }
+input { width: 5em; }
+textarea { width: 100%; resize: vertical; }
+button { color: inherit; background: #f5f7f8; cursor: pointer; }
+button:hover:enabled { background: #e9eff2; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid #286690; outline-offset: 2px; }
+.actions { margin: 12px 0; }
+#experiment-note { margin: 0; color: #374e60; }
+.journal-head { justify-content: space-between; align-items: center; margin: 24px 0 8px; }
+.columns, summary { display: grid; grid-template-columns: 58px minmax(0,1fr) 91px 64px; gap: 5px; padding: 8px 0; }
+.columns { border-bottom: 1px solid #adb9be; color: #4a5963; font-size: 14px; }
+details { border-bottom: 1px solid #dfe4e7; }
+summary { cursor: pointer; list-style: none; font: 14px/1.5 ui-monospace, monospace; }
+summary::-webkit-details-marker { display: none; }
+.method::before { content: "▸ "; }
+details[open] .method::before { content: "▾ "; }
+.url, pre { overflow-wrap: anywhere; }
+.time, .columns span:last-child { text-align: right; }
+.status { color: #17684d; font-weight: bold; }
+[data-state="pending"] .status { color: #805c0e; }
+[data-state="error"] .status { color: #a13132; }
+pre { margin: 0 0 8px; padding: 10px; background: #f4f6f7; white-space: pre-wrap; }
+@media (max-width: 520px) {
+  main { margin: 18px auto; }
+  .source { flex-basis: 100%; }
+  .columns, summary { grid-template-columns: 45px minmax(0,1fr) 76px 53px; font-size: 12px; }
+}
+</style>
+</head>
+<body>
+<main>
+<h1>Табло запросов</h1>
+<form id="words">
+  <label class="source">Текст для подсчёта
+    <textarea id="source" rows="1">кот спит кот ест кот спит</textarea>
+  </label>
+  <label>Топ <input type="number" id="limit" min="1" step="1" value="2" required></label>
+  <button>Посчитать</button>
+</form>
+<div class="actions">
+  <button id="wrong">Проверить 405</button>
+  <button id="parallel">Показать параллельность</button>
+  <button id="health">Проверить сервер</button>
+</div>
+<p id="experiment-note" role="status"></p>
+<section aria-labelledby="journal-title">
+  <div class="journal-head">
+    <h2 id="journal-title">Журнал запросов</h2>
+    <button id="clear" disabled>Очистить завершённые</button>
+  </div>
+  <div class="columns" aria-hidden="true"><span>Метод</span><span>Путь</span><span>Статус</span><span>Время</span></div>
+  <div id="entries"></div>
+</section>
+</main>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const entries = byId("entries");
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function refreshJournal() {
+  byId("clear").disabled = !entries.querySelector('details:not([data-state="pending"])');
+}
+
+function pendingRow(method, path) {
+  const row = document.createElement("details");
+  row.dataset.state = "pending";
+  const summary = document.createElement("summary");
+  for (const [name, text] of [["method", method], ["url", path], ["status", "Ожидание"], ["time", "…"]]) {
+    const cell = document.createElement("span");
+    cell.className = name;
+    cell.textContent = text;
+    summary.append(cell);
+  }
+  const output = document.createElement("pre");
+  output.textContent = "Ожидаем ответ сервера…";
+  row.append(summary, output);
+  entries.prepend(row);
+  refreshJournal();
+  return row;
+}
+
+async function send(path, {method = "GET", data, expand = false} = {}) {
+  const row = pendingRow(method, path);
+  const start = performance.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 9000);
+  let status = 0;
+  try {
+    const options = {method, signal: controller.signal, cache: "no-store"};
+    if (data !== undefined) {
+      options.headers = {"Content-Type": "application/json"};
+      options.body = JSON.stringify(data);
+    }
+    const response = await fetch(path, options);
+    const raw = await response.text();
+    status = response.status;
+    const headers = ["Content-Type", "Content-Length", "Allow"]
+      .filter(key => response.headers.has(key))
+      .map(key => key + ": " + response.headers.get(key));
+    let body = raw;
+    try { body = JSON.stringify(JSON.parse(raw), null, 2); } catch { /* Plain text response. */ }
+    row.querySelector("pre").textContent = headers.join("\n") + "\n\n" + body;
+    row.querySelector(".status").textContent = String(status);
+    row.dataset.state = response.ok ? "done" : "error";
+  } catch (error) {
+    row.querySelector(".status").textContent = controller.signal.aborted ? "Тайм-аут" : "Ошибка сети";
+    row.querySelector("pre").textContent = error.message;
+    row.dataset.state = "error";
+  } finally {
+    clearTimeout(timer);
+    row.querySelector(".time").textContent = Math.round(performance.now() - start) + " мс";
+    if (expand || row.dataset.state === "error") row.open = true;
+    refreshJournal();
+  }
+  return status;
+}
+
+async function waitForStart(run, signal) {
+  while (!signal.aborted) {
+    const response = await fetch("/demo/state", {signal, cache: "no-store"});
+    if (!response.ok) throw new Error("Состояние сервера недоступно");
+    const state = await response.json();
+    if (state.active && state.run === run) return;
+    await delay(80);
+  }
+  throw new Error("Ожидание завершилось");
+}
+
+byId("parallel").onclick = async () => {
+  const button = byId("parallel");
+  const note = byId("experiment-note");
+  button.disabled = true;
+  note.textContent = "Ждём подтверждения от сервера…";
+  const run = crypto.getRandomValues(new Uint32Array(1))[0].toString(16);
+  const controller = new AbortController();
+  let slowPending = true;
+  const slow = send("/demo/slow?run=" + run).finally(() => { slowPending = false; });
+  const timer = setTimeout(() => controller.abort(), 2800);
+  let fastFinishedFirst = false;
+  try {
+    await Promise.race([
+      waitForStart(run, controller.signal),
+      slow.then(() => { throw new Error("Медленный запрос завершился до подтверждения"); })
+    ]);
+    note.textContent = "Обработчик ждёт. Отправляем три быстрых запроса.";
+    const probes = [0, 180, 360].map(async ms => {
+      await delay(ms);
+      return send("/health");
+    });
+    const results = await Promise.all(probes);
+    fastFinishedFirst = results.every(status => status === 200) && slowPending;
+    if (fastFinishedFirst) {
+      note.textContent = "Три ответа 200 получены, медленный запрос ещё выполняется.";
+    } else {
+      note.textContent = "Сравните порядок завершения в журнале.";
+    }
+  } catch {
+    note.textContent = "Старт не подтверждён. Проверьте ответ медленного запроса.";
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+    const status = await slow;
+    if (status === 409) note.textContent = "Сценарий уже запущен в другой вкладке.";
+    else if (fastFinishedFirst && status === 200) note.textContent = "Готово. Все три быстрых ответа пришли раньше медленного.";
+    button.disabled = false;
+  }
+};
+byId("health").onclick = () => send("/health");
+byId("words").onsubmit = event => {
+  event.preventDefault();
+  send("/words/top/" + encodeURIComponent(byId("limit").value), {
+    method: "POST", data: {text: byId("source").value}, expand: true
+  });
+};
+byId("wrong").onclick = () => send("/words/top/2", {expand: true});
+byId("clear").onclick = () => {
+  for (const row of entries.querySelectorAll('details:not([data-state="pending"])')) row.remove();
+  refreshJournal();
+};
+</script>
+</body>
+</html>
